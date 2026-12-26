@@ -344,7 +344,9 @@ def generate_response(state: TutorState) -> TutorState:
 
     if _has_tool_calls:
         new_messages.append(response)
+        previous_exercise = state.get("last_exercise")
         tool_results = execute_tool_calls(response, state, TOOLS_BY_NAME)
+        generated_exercise = state.get("last_exercise") is not previous_exercise
         new_messages.extend(tool_results)
 
         # Call LLM again with tool results for final response
@@ -352,8 +354,13 @@ def generate_response(state: TutorState) -> TutorState:
             final_llm = make_llm(temperature=0.7)
             final_response = final_llm.invoke(messages_for_response(system_prompt, new_messages))
             clean_response = strip_leading_raw_tool_call(extract_text(final_response.content))
+            if generated_exercise and not clean_response.strip():
+                raise ValueError("Missing exercise prompt")
             new_messages.append(AIMessage(content=clean_response or "I couldn't complete that response just now. Please try again."))
         except Exception as exc:
+            # A failed generation must not commit a placeholder or consume the retry ID.
+            if generated_exercise:
+                raise
             logger.warning("generate_response: Final LLM call failed: %s", exc)
             fallback = AIMessage(content=(
                 "I've processed your response but I'm having trouble formulating my reply right now. "

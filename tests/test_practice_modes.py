@@ -171,3 +171,20 @@ def test_korean_and_japanese_hint_phrases_route_to_chat_during_active_exercise()
         ))
         assert routed["intent"] == "chat", f"Failed for phrase: {phrase}"
 
+
+
+def test_failed_exercise_render_does_not_return_a_placeholder(monkeypatch):
+    from unittest.mock import MagicMock
+    import pytest
+    from app import graph
+    from langchain_core.messages import AIMessage
+
+    model = MagicMock()
+    model.bind_tools.return_value.invoke.return_value = AIMessage(content="", tool_calls=[
+        {"name": "generate_exercise", "args": {"skill": "reading"}, "id": "new"}
+    ])
+    model.invoke.side_effect = TimeoutError("render failed")
+    monkeypatch.setattr(graph, "make_llm", lambda **kwargs: model)
+    monkeypatch.setitem(graph.TOOLS_BY_NAME, "generate_exercise", MagicMock())
+    with pytest.raises(TimeoutError):
+        graph.generate_response(_state(intent="exercise_request"))
