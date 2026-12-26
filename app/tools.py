@@ -16,6 +16,7 @@ Error handling:
 
 import json
 import os
+from typing import Literal
 
 from langchain.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
@@ -339,6 +340,11 @@ def format_grade_feedback(grade_result: str) -> str:
     the backend prevents a raw JSON object from reaching chat history, TTS, or
     the exercise UI when a model returns the tool result verbatim.
     """
+    return parse_grade(grade_result)[1]
+
+
+def parse_grade(grade_result: str) -> tuple[Literal["correct", "incorrect", "unavailable"], str]:
+    """Return a machine-readable outcome and its learner-facing message together."""
     content = grade_result.strip()
     if content.startswith("```"):
         content = content.split("\n", 1)[1] if "\n" in content else ""
@@ -348,20 +354,26 @@ def format_grade_feedback(grade_result: str) -> str:
     try:
         result = json.loads(content)
     except (TypeError, json.JSONDecodeError):
-        return "I couldn't grade that answer reliably. Please try submitting it again."
+        result = None
+    if (not isinstance(result, dict)
+            or not isinstance(result.get("explanation", ""), str)
+            or not isinstance(result.get("correct_answer"), (str, type(None)))):
+        return "unavailable", "I couldn't grade that answer reliably. Please try submitting it again."
 
     explanation = str(result.get("explanation") or "").strip()
     correct_answer = result.get("correct_answer")
+    if result.get("error"):
+        return "unavailable", explanation or "Grading is unavailable. Please try again."
     if result.get("correct") is True:
-        return "Correct!" + (f" {explanation}" if explanation else " Nice work.")
+        return "correct", "Correct!" + (f" {explanation}" if explanation else " Nice work.")
     if result.get("correct") is False:
         feedback = "Not quite."
         if explanation:
             feedback += f" {explanation}"
         if isinstance(correct_answer, str) and correct_answer.strip():
             feedback += f"\n\n**Suggested answer**\n{correct_answer.strip()}"
-        return feedback
-    return explanation or "I couldn't grade that answer right now. Please try submitting it again."
+        return "incorrect", feedback
+    return "unavailable", explanation or "I couldn't grade that answer right now. Please try submitting it again."
 
 
 @tool

@@ -46,6 +46,7 @@ from .graph import graph_no_tts
 from .text_utils import extract_text
 from .logging_config import RequestIdMiddleware, RequestLoggingMiddleware, configure_logging, get_logger
 from .schemas import (
+    ActiveExercise,
     ChatRequest,
     DependencyHealthResponse,
     HealthResponse,
@@ -516,6 +517,26 @@ async def create_or_load_session(
     }
 
 
+def _active_exercise(exercise: dict) -> dict | None:
+    if not exercise.get("active"):
+        return None
+    return ActiveExercise(
+        prompt=exercise.get("prompt"), practice_type=exercise.get("practice_type")
+    ).model_dump()
+
+
+@app.delete("/session/{session_id}/exercise", response_model=MutationResponse)
+async def end_exercise(session_id: str, user: CurrentUser):
+    async with _acquire_session_lock(session_id):
+        session = await _load_owned_session(session_id, user)
+        saved = await asyncio.to_thread(
+            save_turn, session_id, session["chat_history"], {"active": False}, session["mistake_log"]
+        )
+        if not saved:
+            raise SessionNotFoundError()
+    return {"ok": True}
+
+
 @app.get("/session/{session_id}", response_model=SessionDetailResponse)
 async def get_session(
     session_id: str,
@@ -531,6 +552,7 @@ async def get_session(
         "level": session["level"],
         "title": session.get("title", ""),
         "chat_history": session.get("chat_history", []),
+        "active_exercise": _active_exercise(session.get("last_exercise") or {}),
         "created_at": session["created_at"],
         "updated_at": session["updated_at"],
     }
@@ -594,25 +616,33 @@ async def _run_and_save_turn(
     hint_request: bool,
     graph_runner: Any,
     request: Request | None,
-) -> tuple[str, str, str | None]:
+    turn_id: str | None = None,
+) -> tuple[dict, str, str | None]:
     """Execute LangGraph agent, extract final response, and persist complete turn in SQLite.
 
     Acquires the per-session lock first so overlapping turns on the same session
     serialize cleanly and reload fresh history from SQLite before graph execution.
     Runs as a shielded background task so client disconnects during the 5-50s graph
     execution do not abort LLM generation or drop SQLite turn history.
-    Returns (intent, final_reply, error_message).
+    Returns (completion metadata, final_reply, error_message).
     """
-    intent = "chat"
+    completion: dict[str, Any] = {"intent": "chat", "practice_type": practice_type, "turn_id": turn_id}
     final_reply = ""
     try:
         async with _acquire_session_lock(session_id):
             fresh_session = await asyncio.to_thread(load_session, session_id)
             if not fresh_session:
                 logger.warning("Session %s not found upon lock acquisition (deleted while queued)", session_id)
-                return intent, "", "Session not found. It may have been deleted."
+                return completion, "", "Session not found. It may have been deleted."
 
             full_history = fresh_session.get("chat_history", [])
+            # A disconnected client can retry while the original graph is still running.
+            # Check under the same session lock used to commit the original turn.
+            if turn_id:
+                for entry in reversed(full_history):
+                    if entry.get("role") == "assistant" and entry.get("turn_id") == turn_id:
+                        return entry["completion"], entry["content"], None
+
             replay_history = (
                 full_history[-MAX_REPLAY_TURNS:]
                 if len(full_history) > MAX_REPLAY_TURNS
@@ -650,42 +680,57 @@ async def _run_and_save_turn(
                         )
             except asyncio.TimeoutError:
                 logger.warning("Graph execution timed out for session %s (>=%.1fs)", session_id, graph_timeout)
-                return intent, "", "The tutor took too long to respond. Please try again."
+                return completion, "", "The tutor took too long to respond. Please try again."
             except Exception as exc:
                 logger.exception("Graph execution failed for session %s: %s", session_id, exc)
-                return intent, "", "Our tutor is having a moment. Please try again."
+                return completion, "", "Our tutor is having a moment. Please try again."
 
             # Extract final reply and intent strictly from final_state
             # (reflecting guardrails, tool feedback formatting, and envelope cleanup)
-            intent = final_state.get("intent", "chat")
+            completion["intent"] = final_state.get("intent", "chat")
             for msg in reversed(final_state.get("messages", [])):
                 if isinstance(msg, AIMessage) and msg.content:
                     final_reply = extract_text(msg.content)
                     break
 
-            # Persist complete turn history in SQLite
+            if not final_reply.strip():
+                return completion, "", "The tutor gave an empty response. Please try again."
+
+            exercise = final_state.get("last_exercise") or {}
+            if completion["intent"] == "exercise_request" and exercise.get("active"):
+                if exercise == fresh_session.get("last_exercise") and "prompt" in exercise:
+                    return completion, "", "Could not replace the exercise. Please try again."
+                exercise = {**exercise, "prompt": final_reply, "practice_type": practice_type}
+            completion["active_exercise"] = _active_exercise(exercise)
+            completion["grade_status"] = final_state.get("grade_status")
+            assistant: dict[str, Any] = {"role": "assistant", "content": final_reply}
+            if turn_id:
+                assistant.update(turn_id=turn_id, completion=completion)
+
             new_full_history = [
                 *full_history,
                 {"role": "user", "content": user_message},
-                {"role": "assistant", "content": final_reply},
+                assistant,
             ]
             bounded_mistakes = final_state.get("mistake_log", [])[-50:]
             try:
-                await asyncio.to_thread(
+                saved = await asyncio.to_thread(
                     save_turn,
                     session_id,
                     new_full_history,
-                    final_state.get("last_exercise", {}),
+                    exercise,
                     bounded_mistakes,
                 )
+                if not saved:
+                    return completion, "", "Session not found."
             except Exception as exc:
                 logger.exception("Failed to save session %s: %s", session_id, exc)
-                return intent, "", "Unable to save this reply. Please try again."
+                return completion, "", "Unable to save this reply. Please try again."
 
-            return intent, final_reply, None
+            return completion, final_reply, None
     except Exception as exc:
         logger.exception("Unexpected error during _run_and_save_turn for session %s: %s", session_id, exc)
-        return intent, "", "Our tutor is having a moment. Please try again."
+        return completion, "", "Our tutor is having a moment. Please try again."
 
 
 @app.post("/chat")
@@ -707,7 +752,7 @@ async def chat(
     TTS is still synthesized separately via the /tts endpoint.
     """
     # Load session and verify ownership
-    session = await _load_owned_session(body.session_id, user)
+    await _load_owned_session(body.session_id, user)
     user_id = _user_id(user)
 
     async def _event_generator() -> AsyncGenerator[str, None]:
@@ -719,6 +764,7 @@ async def chat(
                 user_message=body.message,
                 practice_type=body.practice_type,
                 hint_request=body.hint_request,
+                turn_id=body.turn_id,
                 graph_runner=graph_runner,
                 request=request,
             )
@@ -726,18 +772,15 @@ async def chat(
         _background_turns.add(task)
         task.add_done_callback(_background_turns.discard)
 
-        intent = "chat"
-        final_reply = ""
-        error_message: str | None = None
         try:
-            intent, final_reply, error_message = await asyncio.shield(task)
+            completion, final_reply, error_message = await asyncio.shield(task)
         except asyncio.CancelledError:
             logger.info("Client disconnected during turn for session %s; background turn task continuing", body.session_id)
             raise
 
         if error_message:
             yield _sse_event("error", message=error_message)
-            yield _sse_event("done", intent=intent, practice_type=body.practice_type)
+            yield _sse_event("done", **completion)
             return
 
         # Stream the clean, post-processed reply token-by-token (words) for typing UX
@@ -751,7 +794,7 @@ async def chat(
                     await asyncio.sleep(0.01)
 
         # Send completion event
-        yield _sse_event("done", intent=intent, practice_type=body.practice_type)
+        yield _sse_event("done", **completion)
 
     gen = _event_generator()
     return StreamingResponse(

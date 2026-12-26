@@ -2,7 +2,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 LanguageCode = Literal["en", "ko", "ja"]
 Level = Literal["beginner", "intermediate", "advanced"]
@@ -43,6 +43,7 @@ class ChatRequest(RequestModel):
     message: str
     practice_type: PracticeType | None = None
     hint_request: bool = False
+    turn_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("session_id")
     @classmethod
@@ -84,7 +85,13 @@ class SessionResponse(BaseModel):
     created_at: str
 
 
+class ActiveExercise(BaseModel):
+    prompt: str | None = None
+    practice_type: PracticeType | None = None
+
+
 class SessionDetailResponse(SessionResponse):
+    active_exercise: ActiveExercise | None = None
     title: str = ""
     chat_history: list[dict[str, Any]]
     updated_at: str

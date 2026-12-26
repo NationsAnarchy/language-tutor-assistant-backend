@@ -27,8 +27,8 @@ from .tools import (
     generate_exercise,
     grade_answer,
     log_mistake,
-    format_grade_feedback,
     make_llm,
+    parse_grade,
     retrieve_grammar,
     retrieve_vocab,
 )
@@ -117,6 +117,9 @@ def _build_system_prompt(state: TutorState) -> str:
         language=state["language"],
         level=state["level"],
     )
+    exercise = state.get("last_exercise") or {}
+    if state.get("intent") == "answer_submission" and exercise.get("prompt"):
+        prompt += f"\nGrade against this exercise shown to the learner: {exercise['prompt']}"
     practice_type = state.get("practice_type")
     if practice_type:
         recent_mistakes = state.get("mistake_log", [])[-5:]
@@ -253,6 +256,31 @@ def retrieve(state: TutorState) -> TutorState:
     return {**state, "messages": new_messages}
 
 
+def _grade_response(state: TutorState, response: AIMessage | None) -> TutorState:
+    """Only a definitive grade can close the exercise or commit new mistakes."""
+    grade = ""
+    messages = list(state["messages"])
+    working = {**state, "mistake_log": list(state.get("mistake_log", []))}
+    if response and response.tool_calls:
+        results = execute_tool_calls(response, working, TOOLS_BY_NAME)
+        grade_ids = {call["id"] for call in response.tool_calls if call["name"] == "grade_answer"}
+        grade = next((extract_text(item.content) for item in results if item.tool_call_id in grade_ids), "")
+        messages.extend([response, *results])
+    elif response:
+        grade = strip_leading_raw_tool_call(extract_text(response.content)).strip()
+
+    status, feedback = parse_grade(grade)
+    messages.append(AIMessage(content=feedback))
+    return {
+        **state,
+        "messages": messages,
+        "grade_status": status,
+        "last_exercise": state["last_exercise"] if status == "unavailable" else {"active": False},
+        "mistake_log": working["mistake_log"] if status == "incorrect" else state.get("mistake_log", []),
+        "deterministic_reply": True,
+    }
+
+
 def generate_response(state: TutorState) -> TutorState:
     """Call the LLM to produce the final tutor response.
 
@@ -260,6 +288,7 @@ def generate_response(state: TutorState) -> TutorState:
     the grade_answer + log_mistake tools. Includes error handling for graceful
     degradation.
     """
+    intent = state["intent"]
     system_prompt = _build_system_prompt(state)
     messages = messages_for_response(system_prompt, state["messages"])
 
@@ -270,12 +299,17 @@ def generate_response(state: TutorState) -> TutorState:
     except Exception as exc:
         # Graceful degradation: return a friendly fallback message
         logger.warning("generate_response: LLM call failed: %s", exc)
+        if intent == "answer_submission":
+            return _grade_response(state, None)
         fallback = AIMessage(content=(
             f"I'm sorry, I'm having a little trouble thinking right now. "
             f"Please try again in a moment! We can continue practicing {state['language']}."
         ))
         new_messages = list(state["messages"]) + [fallback]
         return {**state, "messages": new_messages, "deterministic_reply": False}
+
+    if intent == "answer_submission":
+        return _grade_response(state, response)
 
     new_messages = list(state["messages"])
 
@@ -291,24 +325,9 @@ def generate_response(state: TutorState) -> TutorState:
         # prose. The prose is safe to show without spending another model call.
         if visible_content:
             new_messages.append(AIMessage(content=visible_content))
-            if state["intent"] == "answer_submission":
-                state["last_exercise"] = {"active": False}
             return {**state, "messages": new_messages, "deterministic_reply": False}
         # A raw action with no prose needs a clean response below.
         _content = visible_content
-    # Some providers occasionally return the grade schema as plain text rather
-    # than issuing the requested tool call. Treat that schema as internal data
-    # as well, so it cannot leak into the chat bubble or TTS.
-    if state["intent"] == "answer_submission" and not _has_tool_calls:
-        try:
-            raw_grade = json.loads(_content)
-        except json.JSONDecodeError:
-            raw_grade = None
-        if isinstance(raw_grade, dict) and {"correct", "explanation", "correct_answer"}.issubset(raw_grade):
-            new_messages.append(AIMessage(content=format_grade_feedback(_content)))
-            state["last_exercise"] = {"active": False}
-            return {**state, "messages": new_messages, "deterministic_reply": True}
-
     if not _has_tool_calls and (not visible_content or (_content.startswith("{") and "\"action\"" in _content)):
         logger.info("generate_response: Detected raw text tool call, regenerating without tools")
         try:
@@ -317,38 +336,16 @@ def generate_response(state: TutorState) -> TutorState:
             response = llm_plain.invoke(messages)
             clean_response = strip_leading_raw_tool_call(extract_text(response.content))
             new_messages.append(AIMessage(content=clean_response or "I couldn't complete that response just now. Please try again."))
-            if state["intent"] == "answer_submission":
-                state["last_exercise"] = {"active": False}
             return {**state, "messages": new_messages, "deterministic_reply": False}
         except Exception as exc:
             logger.warning("generate_response: Retry LLM call failed: %s", exc)
             new_messages.append(response)  # fall back to original (imperfect) response
-            if state["intent"] == "answer_submission":
-                state["last_exercise"] = {"active": False}
             return {**state, "messages": new_messages, "deterministic_reply": False}
 
     if _has_tool_calls:
         new_messages.append(response)
         tool_results = execute_tool_calls(response, state, TOOLS_BY_NAME)
         new_messages.extend(tool_results)
-
-        # A grade is structured internal data, not tutor prose.  Render it
-        # deterministically so JSON can never leak into the conversation or
-        # the text sent to TTS. This also handles correct, incorrect, and
-        # temporarily-unavailable grading outcomes consistently.
-        if state["intent"] == "answer_submission":
-            grade_result = next(
-                (extract_text(message.content) for message in tool_results
-                 if message.tool_call_id in {
-                     call["id"] for call in response.tool_calls
-                     if call["name"] == "grade_answer"
-                 }),
-                None,
-            )
-            if grade_result is not None:
-                new_messages.append(AIMessage(content=format_grade_feedback(grade_result)))
-                state["last_exercise"] = {"active": False}
-                return {**state, "messages": new_messages, "deterministic_reply": True}
 
         # Call LLM again with tool results for final response
         try:
@@ -365,10 +362,6 @@ def generate_response(state: TutorState) -> TutorState:
             new_messages.append(fallback)
     else:
         new_messages.append(response)
-
-    # Clear active exercise if the user just submitted an answer
-    if state["intent"] == "answer_submission":
-        state["last_exercise"] = {"active": False}
 
     return {**state, "messages": new_messages, "deterministic_reply": False}
 

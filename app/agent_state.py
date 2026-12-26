@@ -22,3 +22,4 @@ class TutorState(TypedDict):
     practice_type: Literal["grammar", "vocabulary", "reading", "writing", "translation", "mistake_review"] | None
     hint_request: bool | None
     deterministic_reply: bool | None
+    grade_status: Literal["correct", "incorrect", "unavailable"] | None
