@@ -120,6 +120,7 @@ def execute_tool_calls(response: Any, state: dict[str, Any], tools_by_name: dict
             results.append(ToolMessage(content=str(result), tool_call_id=tool_call["id"]))
             if tool_call["name"] == "generate_exercise":
                 state["last_exercise"] = {
+                    "practice_type": args.get("skill"),
                     "active": True,
                     "language": state["language"],
                     "level": state["level"],

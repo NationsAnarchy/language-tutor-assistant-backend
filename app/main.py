@@ -17,7 +17,7 @@ import os
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, get_args
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -700,7 +700,8 @@ async def _run_and_save_turn(
             if completion["intent"] == "exercise_request" and exercise.get("active"):
                 if exercise == fresh_session.get("last_exercise") and "prompt" in exercise:
                     return completion, "", "Could not replace the exercise. Please try again."
-                exercise = {**exercise, "prompt": final_reply, "practice_type": practice_type}
+                mode = practice_type or exercise.get("practice_type")
+                exercise = {**exercise, "prompt": final_reply, "practice_type": mode if mode in get_args(PracticeType) else None}
             completion["active_exercise"] = _active_exercise(exercise)
             completion["grade_status"] = final_state.get("grade_status")
             assistant: dict[str, Any] = {"role": "assistant", "content": final_reply}

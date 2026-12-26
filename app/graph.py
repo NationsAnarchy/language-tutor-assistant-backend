@@ -347,6 +347,9 @@ def generate_response(state: TutorState) -> TutorState:
         previous_exercise = state.get("last_exercise")
         tool_results = execute_tool_calls(response, state, TOOLS_BY_NAME)
         generated_exercise = state.get("last_exercise") is not previous_exercise
+        if generated_exercise:
+            # The tool can also be selected for a free-form chat request.
+            state["intent"] = "exercise_request"
         new_messages.extend(tool_results)
 
         # Call LLM again with tool results for final response

@@ -188,3 +188,20 @@ def test_failed_exercise_render_does_not_return_a_placeholder(monkeypatch):
     monkeypatch.setitem(graph.TOOLS_BY_NAME, "generate_exercise", MagicMock())
     with pytest.raises(TimeoutError):
         graph.generate_response(_state(intent="exercise_request"))
+
+
+def test_free_form_chat_can_generate_an_exercise(monkeypatch):
+    from unittest.mock import MagicMock
+    from app import graph
+    from langchain_core.messages import AIMessage
+
+    model = MagicMock()
+    model.bind_tools.return_value.invoke.return_value = AIMessage(content="", tool_calls=[
+        {"name": "generate_exercise", "args": {"skill": "reading"}, "id": "new"}
+    ])
+    model.invoke.return_value = AIMessage(content="Read this passage.")
+    monkeypatch.setattr(graph, "make_llm", lambda **kwargs: model)
+    monkeypatch.setitem(graph.TOOLS_BY_NAME, "generate_exercise", MagicMock())
+    result = graph.generate_response(_state(intent="chat"))
+    assert result["intent"] == "exercise_request"
+    assert result["last_exercise"]["practice_type"] == "reading"
