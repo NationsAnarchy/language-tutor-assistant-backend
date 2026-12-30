@@ -24,7 +24,8 @@ def test_tts_uses_a_localized_notice_for_long_responses():
     assert result.endswith("전체 답변은 위의 메시지에서 확인해 주세요.")
 
 
-def test_tts_handles_quotes_and_avoids_cutting_at_numbered_markers():
+def test_tts_handles_quotes_and_avoids_cutting_at_numbered_markers(monkeypatch):
+    monkeypatch.setattr("app.tts._MAX_SPOKEN_CHARACTERS", 500)
     # Similar to the user's software development vocabulary message
     sample = (
         "Here is a curated list of common software development vocabulary:\n\n"
@@ -42,7 +43,7 @@ def test_tts_handles_quotes_and_avoids_cutting_at_numbered_markers():
 
     result = _build_tts_text(sample, "en", "normal")
 
-    assert len(result) <= _MAX_SPOKEN_CHARACTERS
+    assert len(result) <= 500
     assert result.endswith("For the full answer, please read the message above.")
     # Ensure it doesn't leave a dangling "2." or "2" right before the notice
     assert "2.\n\nFor the full answer" not in result

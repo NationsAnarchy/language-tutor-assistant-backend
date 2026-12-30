@@ -636,3 +636,67 @@ async def test_different_sessions_do_not_block_each_other(monkeypatch):
         assert session_b not in main._session_locks
     finally:
         app.dependency_overrides.pop(get_graph_runner, None)
+
+
+def test_retry_resume_and_end_exercise(monkeypatch):
+    from app import graph
+
+    client = TestClient(app, headers={"Authorization": "Bearer valid-token"})
+    sid = sessions.create_session("test-user-123", "ja")["session_id"]
+    path = f"/session/{sid}"
+    runner = MagicMock()
+    runner.side_effect = lambda state: {
+        **state, "intent": "exercise_request",
+        "messages": [AIMessage(content="Fill the gap.")],
+        "last_exercise": {"active": True, "context": "internal"},
+    }
+    monkeypatch.setitem(app.dependency_overrides, get_graph_runner, lambda: runner)
+
+    def chat(turn_id, **options):
+        response = client.post("/chat", json={
+            "session_id": sid, "message": "practice", "turn_id": turn_id, **options,
+        })
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert events[-1]["type"] == "done"
+        return events[-1]
+
+    done = chat("one", practice_type="grammar")
+    assert chat("one", practice_type="grammar") == done
+    runner.assert_called_once()
+    session = client.get(path).json()
+    assert len(session["chat_history"]) == 2
+    assert session["active_exercise"] == {"prompt": "Fill the gap.", "practice_type": "grammar"}
+    assert {"type": "done", **session["chat_history"][-1]["completion"]} == done
+
+    model = MagicMock()
+    monkeypatch.setattr(graph, "make_llm", lambda **kwargs: model)
+    model.bind_tools.return_value.invoke.side_effect = [
+        AIMessage(content="malformed grade"), AIMessage(content='{"correct":true,"explanation":"Great"}'),
+    ]
+    runner.side_effect = lambda state: graph.generate_response(graph.route_intent(state))
+    assert chat("two")["grade_status"] == "unavailable"
+    assert client.get(path).json()["active_exercise"] == session["active_exercise"]
+    assert client.get(path + "/mistakes").json() == []
+    assert chat("three")["grade_status"] == "correct"
+    assert client.get(path).json()["active_exercise"] is None
+
+    sessions.save_turn(sid, [], {"active": True, "context": "legacy"}, [])
+    assert client.get(path).json()["active_exercise"]["prompt"] is None
+    assert client.delete(path + "/exercise").json() == {"ok": True}
+    assert client.get(path).json()["active_exercise"] is None
+    assert graph.route_intent({**sessions.load_session(sid), "messages": [HumanMessage(content="Hello")]})["intent"] == "chat"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_turn_retry_runs_graph_once():
+    sid = sessions.create_session("test-user-123", "en")["session_id"]
+    runner = MagicMock(return_value={"messages": [AIMessage(content="Hello")]})
+
+    async def submit():
+        return await main._run_and_save_turn(sid, "test-user-123", "Hi", None, False, runner, None, "same")
+
+    first, second = await asyncio.gather(submit(), submit())
+    assert first == second
+    assert first[1:] == ("Hello", None)
+    runner.assert_called_once()
+    assert len(sessions.load_session(sid)["chat_history"]) == 2
